@@ -1,0 +1,19 @@
+services:
+  instagram-mcp:
+    build: .
+    user: "${MCP_UID:-10001}:10001"
+    command: ["python", "-m", "src", "--http", "--bind", "0.0.0.0", "--env-file", "/run/instagram/.env"]
+    volumes:
+      - type: bind
+        source: ./config
+        target: /run/instagram
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:8000:8000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

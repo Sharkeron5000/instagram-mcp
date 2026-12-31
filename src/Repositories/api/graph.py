@@ -1,0 +1,188 @@
+import re
+from urllib.parse import urlsplit
+
+import httpx
+from pydantic import TypeAdapter, ValidationError
+
+from src.presenter import MEDIA_PATH, Cursor, HistoryPage, Insights, MediaId, Username, Video, count, normalize_username
+from src.Repositories.api.facebook_tokens import validate_token
+
+FIELDS = "id,username,media_type,permalink,timestamp,like_count,comments_count"
+BASIC = ("views", "reach", "likes", "comments", "saved", "shares", "total_interactions")
+WATCH = ("ig_reels_avg_watch_time", "ig_reels_video_view_total_time")
+BAD_DATA = "Meta вернула неполный или неожиданный ответ."
+ID = TypeAdapter(MediaId)
+AFTER = TypeAdapter(Cursor)
+NAME = TypeAdapter(Username)
+
+
+class InvalidParameter(ValueError):
+    """Graph error 100 can mean a metric is unsupported for this video."""
+
+
+def graph_video(row: dict) -> Video:
+    try:
+        path = urlsplit(row["permalink"]).path
+        match = re.fullmatch(MEDIA_PATH, path)
+        if not match:
+            raise ValueError
+        return Video(
+            code=match["code"], media_id=ID.validate_python(row["id"]),
+            kind="reel" if match["path"].startswith("reel") or row.get("media_product_type") == "REELS" else "video",
+            is_longform=match["path"] == "video" or row.get("media_product_type") == "LONGFORM_VIDEO",
+            author=row.get("username"), caption=row.get("caption"), published_at=row.get("timestamp"),
+            likes=count(row.get("like_count")), comments=count(row.get("comments_count")),
+            views=count(row.get("view_count")),
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError(BAD_DATA) from None
+
+
+class InstagramGraph:
+    def __init__(self, client: httpx.AsyncClient, token: str, login: str = "instagram", user_id: str = ""):
+        if login not in ("instagram", "facebook"):
+            raise ValueError("IG_LOGIN должен быть instagram или facebook.")
+        self.client = client
+        self.login = login
+        self.access_token = token
+        self.user_id = user_id
+        self.fields = FIELDS + (",caption,media_product_type" if login == "facebook" else "")
+
+    @property
+    def access_token(self) -> str:
+        return self._token
+
+    @access_token.setter
+    def access_token(self, token: str) -> None:
+        if self.login == "facebook" and token:
+            validate_token(token)
+        elif token and (not token.isascii() or not token.isprintable() or " " in token):
+            raise ValueError("Проверьте формат IG_ACCESS_TOKEN.")
+        self._token = token
+
+    async def _get(self, path: str, **params) -> dict:
+        if not self._token:
+            raise ValueError("Укажите IG_ACCESS_TOKEN в окружении сервера. Не передавайте токен в чат.")
+        try:
+            response = await self.client.get(
+                f"https://graph.{self.login}.com/v27.0/{path}", params=params,
+                headers={"Authorization": f"Bearer {self._token}"}, follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            raise ValueError("Meta недоступна. Повторите позже.") from None
+        if response.status_code == 429:
+            raise ValueError("Лимит запросов Meta. Повторите позже.")
+        try:
+            data = response.json()
+        except ValueError:
+            raise ValueError(BAD_DATA) from None
+        if not isinstance(data, dict):
+            raise ValueError(BAD_DATA)
+        if not response.is_success or "error" in data:
+            error = data.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if code == 190 or response.status_code == 401:
+                raise ValueError("Обновите токен IG_ACCESS_TOKEN и проверьте IG_LOGIN.")
+            if code in (4, 17, 32, 613):
+                raise ValueError("Лимит запросов Meta. Повторите позже.")
+            if code == 100:
+                raise InvalidParameter("Meta отклонила ID, поля или курсор. Проверьте их и права приложения.")
+            raise ValueError("Meta отклонила запрос. Проверьте права приложения и тип токена.")
+        return data
+
+    def _facebook_id(self) -> str:
+        if not re.fullmatch("[0-9]{1,32}", self.user_id):
+            raise ValueError("Для Facebook Login задайте IG_USER_ID профессионального профиля Instagram.")
+        return self.user_id
+
+    async def _account(self) -> tuple[str, str]:
+        if self.login == "instagram":
+            data = await self._get("me", fields="user_id,username")
+            if "data" in data:
+                users = data["data"]
+                if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+                    raise ValueError(BAD_DATA)
+                data = users[0]
+            key = "user_id"
+        else:
+            data = await self._get(self._facebook_id(), fields="id,username")
+            key = "id"
+        try:
+            return ID.validate_python(data.get(key)), normalize_username(NAME.validate_python(data.get("username")))
+        except ValidationError:
+            raise ValueError(BAD_DATA) from None
+
+    async def mine(self, limit: int, after: str | None) -> HistoryPage:
+        owner, username = await self._account()
+        page = await self._get(f"{owner}/media", fields=self.fields, limit=limit,
+                               **({"after": after} if after else {}))
+        return self._page(username, page, after, self.login)
+
+    async def discovery(self, username: str, limit: int, after: str | None) -> HistoryPage:
+        if self.login != "facebook":
+            raise ValueError("Для Business Discovery требуется Facebook Login. Либо выберите instaloader.")
+        username = normalize_username(NAME.validate_python(username))
+        cursor = f".after({AFTER.validate_python(after)})" if after else ""
+        fields = (f"business_discovery.username({username})"
+                  f"{{username,media{cursor}.limit({limit}){{{self.fields},view_count}}}}")
+        result = (await self._get(self._facebook_id(), fields=fields)).get("business_discovery")
+        if not isinstance(result, dict) or not isinstance(result.get("username"), str) or result["username"].lower() != username:
+            raise ValueError("Проверьте ник и доступность профессионального профиля для Business Discovery.")
+        return self._page(username, result.get("media"), after, "business_discovery")
+
+    @staticmethod
+    def _page(username: str, page: dict, after: str | None, source: str) -> HistoryPage:
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            raise ValueError(BAD_DATA)
+        rows = page["data"]
+        if any(not isinstance(row, dict) or not row.get("media_type") for row in rows):
+            raise ValueError(BAD_DATA)
+        videos = [graph_video(row) for row in rows if row["media_type"] in ("VIDEO", "REELS")]
+        # Discovery provides cursors without a next URL. Never follow or expose paging URLs.
+        paging = page.get("paging") or {}
+        cursor = None
+        if not isinstance(paging, dict):
+            raise ValueError(BAD_DATA)
+        if paging.get("next") or (source == "business_discovery" and rows):
+            cursors = paging.get("cursors") or {}
+            cursor = cursors.get("after") if isinstance(cursors, dict) else None
+            if paging.get("next") and not cursor:
+                raise ValueError(BAD_DATA)
+        if cursor and cursor == after:
+            raise ValueError("Meta повторила курсор. Остановите обход страниц.")
+        return HistoryPage(profile=username, videos=videos, source=source,
+                           posts_scanned=len(rows), next_cursor=cursor)
+
+    async def insights(self, media_id: str) -> Insights:
+        media_id = ID.validate_python(media_id)
+        _, username = await self._account()
+        row = await self._get(media_id, fields=self.fields)
+        if row.get("id") != media_id or not isinstance(row.get("username"), str) or row["username"].lower() != username:
+            raise ValueError("Видео не принадлежит подключённому профилю.")
+        if row.get("media_type") not in ("VIDEO", "REELS"):
+            raise ValueError("Нужен ID видео или Reels из instagram_list_my_videos.")
+        video = graph_video(row)
+        names = BASIC + WATCH if video.kind == "reel" else BASIC
+        warnings = []
+        try:
+            data = await self._get(f"{media_id}/insights", metric=",".join(names))
+        except InvalidParameter:
+            # Older feed videos can support reach and saves but reject the other metrics.
+            fallback = BASIC if video.kind == "reel" else ("reach", "saved")
+            data = await self._get(f"{media_id}/insights", metric=",".join(fallback))
+            warnings.append("Meta отклонила полный набор. Повторный запрос включал " + ", ".join(fallback) + ".")
+        rows = data.get("data")
+        if not isinstance(rows, list):
+            raise ValueError(BAD_DATA)
+        metrics = dict.fromkeys(names)
+        for entry in rows:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                raise ValueError(BAD_DATA)
+            values = entry.get("values")
+            if entry["name"] in metrics and isinstance(values, list) and values and isinstance(values[0], dict):
+                value = values[0].get("value")
+                if type(value) in (int, float) and value >= 0:
+                    metrics[entry["name"]] = value
+        if all(v is None for v in metrics.values()):
+            warnings.append("Нет доступных Insights. Проверьте права, возраст и дату публикации видео.")
+        return Insights(profile=username, video=video, metrics=metrics, warnings=warnings)
