@@ -4,6 +4,7 @@ services:
     user: "${MCP_UID:-10001}:10001"
     command: ["python", "-m", "src", "--http", "--bind", "0.0.0.0", "--env-file", "/run/instagram/.env"]
     volumes:
+      - oauth-data:/var/lib/instagram-mcp
       - type: bind
         source: ./config
         target: /run/instagram
@@ -17,3 +18,6 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+
+volumes:
+  oauth-data:

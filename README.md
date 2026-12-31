@@ -118,7 +118,7 @@ ig.example.org {
 }
 ```
 
-В клиенте с поддержкой Streamable HTTP задайте URL `https://ig.example.org/mcp` и заголовок `Authorization: Bearer <значение MCP_TOKEN>`. Прокси должен сохранять Host и Authorization. Сервер рассчитан на небраузерный клиент без Origin. OAuth и вход через браузер не реализованы. На самом сервере можно использовать `http://127.0.0.1:8000/mcp` с тем же заголовком.
+В клиенте с поддержкой Streamable HTTP задайте URL `https://ig.example.org/mcp` и заголовок `Authorization: Bearer <значение MCP_TOKEN>`. Прокси должен сохранять Host и Authorization. Сервер рассчитан на небраузерный клиент без Origin. Подключение ChatGPT описано ниже. На самом сервере можно использовать `http://127.0.0.1:8000/mcp` с тем же заголовком.
 
 ## Локальный запуск и тесты
 
@@ -132,3 +132,13 @@ IG_USERNAME=instagram .venv/bin/python -m src
 ```
 
 Последняя команда запускает stdio и ждёт подключения MCP-клиента. В клиенте укажите абсолютный путь к `.venv/bin/python`, аргументы `-m`, `src` и рабочий каталог проекта. Сервер и команды `src.tokens` принимают `--env-file ПУТЬ`. Нужен обычный файл с правами 600. Для параметров подключения к Meta приоритет у значений в файле, для `IG_USERNAME`, `MCP_HOST` и `MCP_TOKEN` у окружения процесса. Если при запуске без `--env-file` файла `.env` нет, сервер работает только с переменными процесса без отслеживания изменений. Автотесты работают без Instagram.
+
+## Подключение ChatGPT через OAuth
+
+Сервер обслуживает один Instagram-аккаунт. Разрешение даёт доступ к пяти инструментам чтения, включая закрытую статистику. Прежний Bearer MCP_TOKEN продолжает работать. Для stdio OAuth не нужен.
+
+1. Задайте публичный MCP_HOST и два независимых ключа OAUTH_CLIENT_SECRET и OAUTH_OWNER_KEY в серверном config/.env. Для каждого отдельно выполните `openssl rand -hex 32`. Оставьте оба пустыми для отключения OAuth.
+2. Обновите контейнер командой `MCP_UID="$(stat -c %u config/.env)" docker compose up -d --build` с UID владельца файла. В режиме HTTP используйте один процесс. Одноразовые коды живут в памяти 90 секунд. Хеши выданных токенов хранятся в SQLite в томе oauth-data. Токен доступа действует час, токен обновления действует 30 дней и заменяется при использовании. Для отзыва всех OAuth-сессий смените OAUTH_OWNER_KEY и перезапустите контейнер.
+3. Через HTTPS проксируйте на тот же сервер /mcp, /authorize, /token, /.well-known/oauth-authorization-server, /.well-known/oauth-protected-resource и /.well-known/oauth-protected-resource/mcp. Сохраняйте Host, Origin, Authorization и Cookie. Ограничьте частоту запросов на /authorize и /token. Не записывайте в логи параметры авторизации и тела запросов.
+4. В [ChatGPT Plugins](https://chatgpt.com/plugins) добавьте свой MCP-сервер с URL `https://<MCP_HOST>/mcp`. Выберите OAuth с заранее заданными реквизитами. Client ID — `instagram-chatgpt`, Client Secret — значение OAUTH_CLIENT_SECRET. Разрешение — `instagram.read`. Проверьте адрес возврата `https://chatgpt.com/connector_platform_oauth_redirect`. Другие адреса сервер отклоняет.
+5. На странице /authorize своего домена введите OAUTH_OWNER_KEY и подтвердите чтение. Не отправляйте ключ в чат. Для подключения нужны cookies и браузер, передающий Origin. Если окно закрыто или истекли пять минут, начните заново.

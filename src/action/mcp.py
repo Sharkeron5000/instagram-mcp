@@ -11,6 +11,9 @@ from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from starlette.routing import Mount
+
+from src.action.oauth import OAuth, RESOURCE_PATH
 from src.presenter import MEDIA_PATH, Cursor, HistoryPage, Insights, MediaId, Username, Video, VideoList, normalize_username
 from src.Repositories.api.graph import InstagramGraph
 from src.Repositories.api.public_history import PublicHistory
@@ -95,16 +98,23 @@ def build_server(client: httpx.AsyncClient, default_profile: str = "", host: str
     return server
 
 
-def http_app(server: FastMCP, token: str) -> Starlette:
+def http_app(server: FastMCP, token: str, oauth: OAuth | None = None) -> Starlette:
     if not re.fullmatch(r"[A-Za-z0-9._~-]{32,256}", token):
         raise ValueError("Для HTTP задайте MCP_TOKEN, например через openssl rand -hex 32.")
     app = server.streamable_http_app()
 
     async def authenticate(request, call_next):
         scheme, _, value = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not secrets.compare_digest(value.encode(), token.encode()):
-            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        if scheme.lower() != "bearer" or not (
+            secrets.compare_digest(value.encode(), token.encode()) or (oauth and oauth.valid(value))
+        ):
+            challenge = "Bearer"
+            if oauth:
+                challenge += f' resource_metadata="{oauth.issuer}{RESOURCE_PATH}/mcp", scope="instagram.read"'
+            return Response(status_code=401, headers={"WWW-Authenticate": challenge})
         return await call_next(request)
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=authenticate)
+    if oauth:
+        return Starlette(routes=[*oauth.routes, Mount("/", app=app)], lifespan=app.router.lifespan_context)
     return app

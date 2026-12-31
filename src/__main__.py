@@ -7,6 +7,7 @@ import uvicorn
 
 from src.action.mcp import build_server, http_app
 from src.runtime import Runtime
+from src.action.oauth import OAuth
 
 
 async def main():
@@ -20,7 +21,13 @@ async def main():
         runtime = Runtime(client, path)
         server = build_server(client, runtime.username, runtime.host, graph=runtime.graph)
         if args.http:
-            app = http_app(server, runtime.mcp_token)
+            oauth = None
+            if runtime.oauth_secret or runtime.owner_key:
+                if runtime.mcp_token in (runtime.oauth_secret, runtime.owner_key):
+                    raise ValueError("Не используйте MCP_TOKEN в настройках OAuth.")
+                oauth = OAuth(runtime.host, runtime.oauth_secret, runtime.owner_key,
+                              Path("/var/lib/instagram-mcp/sessions.db"))
+            app = http_app(server, runtime.mcp_token, oauth)
             config = uvicorn.Config(app, host=args.bind, port=8000, access_log=False)
             async with runtime.running(http=True):
                 await uvicorn.Server(config).serve()

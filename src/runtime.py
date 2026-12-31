@@ -32,6 +32,8 @@ class Runtime:
 
         login, user_id, self.app_id = meta_settings(cfg)
         token = cfg.get("IG_ACCESS_TOKEN", os.getenv("IG_ACCESS_TOKEN")) or ""
+        self.oauth_secret = os.getenv("OAUTH_CLIENT_SECRET", cfg.get("OAUTH_CLIENT_SECRET") or "")
+        self.owner_key = os.getenv("OAUTH_OWNER_KEY", cfg.get("OAUTH_OWNER_KEY") or "")
         self.graph = InstagramGraph(client, token, login, user_id)
         self.username = os.getenv("IG_USERNAME", cfg.get("IG_USERNAME") or "")
         self.host = os.getenv("MCP_HOST", cfg.get("MCP_HOST") or "")
