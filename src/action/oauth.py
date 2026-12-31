@@ -14,7 +14,7 @@ from mcp.server.auth.middleware.client_auth import ClientAuthenticator
 from mcp.server.auth.provider import AuthorizationCode, RefreshToken, TokenError
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 CLIENT = "instagram-chatgpt"
@@ -116,7 +116,8 @@ class OAuth:
         pending = self.pending.pop(flow, None)
         if (not pending or pending[0] <= time.time()
                 or not secrets.compare_digest(str(form.get("key", "")).encode(), self.owner.encode())):
-            return Response("Доступ отклонён. Начните подключение заново.", status_code=403, headers=NO_STORE)
+            return PlainTextResponse("Доступ отклонён. Начните подключение заново.",
+                                     status_code=403, headers=NO_STORE)
         _, challenge, state = pending
         code = secrets.token_urlsafe()
         self.codes[code] = AuthorizationCode(

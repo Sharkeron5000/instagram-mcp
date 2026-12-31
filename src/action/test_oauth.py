@@ -64,7 +64,9 @@ class OAuthTests(unittest.IsolatedAsyncioTestCase):
                              ("code_challenge_method", "plain"), ("scope", "write")]:
             r = await self.client.get("/authorize", params={**self.params, field: value})
             self.assertEqual(r.status_code, 400)
-        self.assertEqual((await self.consent("wrong")).status_code, 403)
+        denied = await self.consent("wrong")
+        self.assertEqual(denied.status_code, 403)
+        self.assertIn("charset=utf-8", denied.headers["content-type"])
         self.assertEqual((await self.tools(LEGACY)).status_code, 200)
 
     @running
