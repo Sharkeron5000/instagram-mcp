@@ -46,6 +46,7 @@ def graph_video(row: dict) -> Video:
             author=row.get("username"), caption=row.get("caption"), published_at=row.get("timestamp"),
             likes=count(row.get("like_count")), comments=count(row.get("comments_count")),
             views=count(row.get("view_count")),
+            views_source="graph.view_count" if "view_count" in row else None,
         )
     except (ValueError, TypeError, KeyError, AttributeError):
         raise ValueError(BAD_DATA) from None
@@ -274,7 +275,11 @@ class InstagramGraph:
         metrics.update(replays=None, completion_rate=None)
         if reel:
             metrics.update(follows=None, profile_visits=None)
-        return Insights(profile=username, video=video, metrics=metrics, warnings=warnings)
+        report = Insights(profile=username, video=video, metrics=metrics, warnings=warnings)
+        if report.interaction_check.difference_without_reposts:
+            report.warnings.append("Итог Meta отличается от суммы лайков, комментариев, сохранений и отправок. "
+                                   "См. interaction_check. Включение репостов в итог не подтверждено.")
+        return report
 
     @staticmethod
     def _metrics(data: dict, names: tuple[str, ...]) -> dict[str, int | float | None]:

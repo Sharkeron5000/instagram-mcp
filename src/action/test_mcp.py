@@ -26,6 +26,10 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         def respond(request):
             post = {"shortcode": "A-123", "is_video": True, "product_type": "clips",
                     "video_view_count": 110, "edge_media_to_comment": {"count": 0}}
+            if request.url.path == "/p/unavailable/embed/":
+                return httpx.Response(200, text="login/private-response")
+            if request.url.path == "/p/limited/embed/":
+                return httpx.Response(429)
             if request.url.path == "/p/Long-123/embed/":
                 post.update(shortcode="Long-123", product_type="longform")
                 data = {"gql_data": {"shortcode_media": post}}
@@ -87,6 +91,18 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_permalink(self):
         result = await self.call("instagram_get_video", url="https://www.instagram.com/demo/reel/A-123/?igsh=foo")
         self.assertEqual(result["structuredContent"]["comments"], 0)
+        self.assertEqual(result["structuredContent"]["views_source"], "embed.video_view_count")
+
+    @running
+    async def test_widget_errors_are_distinct_from_invalid_links(self):
+        for url, code in [("https://example.test/p/123/", "INVALID_ARGUMENT"),
+                          ("https://www.instagram.com/p/unavailable/", "UPSTREAM_UNAVAILABLE"),
+                          ("https://www.instagram.com/p/limited/", "UPSTREAM_RATE_LIMITED")]:
+            result = await self.call("instagram_get_video", url=url)
+            self.assertTrue(result["isError"])
+            self.assertEqual(result["_meta"]["error_code"], code)
+            self.assertIn(code, result["content"][0]["text"])
+            self.assertNotIn("private-response", str(result))
 
     @running
     async def test_longform_permalink(self):
@@ -152,6 +168,10 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
         }
 
         def respond(request):
+            if request.url.host == "www.instagram.com":
+                self.assertNotIn("authorization", request.headers)
+                self.assertEqual(request.url.path, "/p/Example/embed/")
+                return httpx.Response(403)
             self.assertEqual(request.url.host, "graph.instagram.com")
             return httpx.Response(200, json=pages[request.url.path.split("/")[-1]])
 
@@ -179,6 +199,8 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(video["media_id"], media_id)
                 report = await call("instagram_get_video_insights", {"media_id": video["media_id"]})
                 self.assertEqual(report["metrics"]["reach"], 521)
+                self.assertIsNone(report["video"]["duration_seconds"])
+                self.assertTrue(any("виджет" in w for w in report["warnings"]))
                 comments = await call("instagram_list_video_comments", {"media_id": media_id})
                 self.assertEqual(comments["comments"][0]["text"], "Тест")
                 audience = await call("instagram_get_account_audience", {"breakdown": "age"})
@@ -200,4 +222,89 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(report["metrics"]["reach"], 521)
                     self.assertIsNone(report["view_trend"])
                     self.assertIsNone(report["app_data_source"])
-                    self.assertTrue(report["warnings"])
+                    self.assertTrue(any("История" in w for w in report["warnings"]))
+
+    async def test_compare_public_and_owner_metrics(self):
+        from src.Repositories.api.graph import InstagramGraph
+        from src.Repositories.api.test_instagram import post
+
+        metrics = dict(views=242, likes=6, comments=0, saved=0, shares=2, reposts=1, total_interactions=9)
+        public = dict(video_duration=34.435, video_view_count=93)
+
+        def respond(request):
+            if request.url.host == "www.instagram.com":
+                self.assertNotIn("authorization", request.headers)
+                return post("Clip", **public)
+            if request.url.path.endswith("/me"):
+                return httpx.Response(200, json={"username": "creator", "user_id": "123"})
+            if request.url.path.endswith("/insights"):
+                return httpx.Response(200, json={"data": [{"name": k, "values": [{"value": v}]}
+                                                           for k, v in metrics.items()]})
+            return httpx.Response(200, json={"id": "42", "username": "creator", "media_type": "VIDEO",
+                                              "permalink": "https://www.instagram.com/reel/Clip/"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
+            server = build_server(upstream, graph=InstagramGraph(upstream, "private-token"))
+
+            async def insights():
+                result = await server.call_tool("instagram_get_video_insights", {"media_id": "42"})
+                return result[1]
+
+            report = await insights()
+            self.assertEqual(report["video"]["duration_seconds"], 34.435)
+            self.assertEqual(report["video"]["duration_source"], "embed.video_duration")
+            self.assertEqual(report["metrics"]["views"], 242)
+            self.assertEqual(report["views_source"], "insights.views")
+            self.assertEqual(report["public_views"], 93)
+            self.assertEqual(report["views_difference"], 149)
+            self.assertEqual(report["metrics"]["total_interactions"], 9)
+            self.assertEqual(report["interaction_check"]["sum_without_reposts"], 8)
+            self.assertEqual(report["interaction_check"]["sum_with_reposts"], 9)
+            self.assertEqual(report["interaction_check"]["difference_with_reposts"], 0)
+            self.assertTrue(report["warnings"])
+
+            metrics.update(views=242.0, likes=6.0, total_interactions=9.0)
+            report = await insights()
+            self.assertEqual(report["views_difference"], 149)
+            self.assertEqual(report["interaction_check"]["difference_with_reposts"], 0)
+
+            del metrics["views"]
+            del metrics["saved"]
+            report = await insights()
+            self.assertIsNone(report["metrics"]["views"])
+            self.assertIsNone(report["views_difference"])
+            self.assertIsNone(report["interaction_check"]["sum_without_reposts"])
+            self.assertIsNone(report["interaction_check"]["sum_with_reposts"])
+
+            public.update(like_and_view_counts_disabled=True, video_duration=-1)
+            report = await insights()
+            self.assertIsNone(report["public_views"])
+            self.assertIsNone(report["video"]["duration_seconds"])
+
+    async def test_slow_widget_does_not_reorder_view_observations(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        from src.presenter import Insights, Video
+
+        history = ViewHistory(Path(self.enterContext(tempfile.TemporaryDirectory())) / "views.db")
+        graph = AsyncMock()
+        graph.insights.side_effect = [
+            Insights(profile="owner", video=Video(code="clip"), metrics={"views": n}) for n in (242, 243)]
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def respond(request):
+            if not started.is_set():
+                started.set()
+                await finish.wait()
+            return httpx.Response(403)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
+            server = build_server(upstream, graph=graph, history=history)
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                tasks.create_task(server.call_tool("instagram_get_video_insights", {"media_id": "42"}))
+                await started.wait()
+                await server.call_tool("instagram_get_video_insights", {"media_id": "42"})
+                finish.set()
+        self.assertEqual(history.observe("42", None).points[-1].views, 243)

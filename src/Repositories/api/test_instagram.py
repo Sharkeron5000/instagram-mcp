@@ -136,3 +136,36 @@ class InstagramTests(IsolatedAsyncioTestCase):
         self.pages["/none/embed/"] = embed({"context": {"username": None, "graphql_media": []}})
         with self.assertRaises(ValueError):
             await self.api.videos("none", 1)
+
+    async def test_retry_transient_video_failure_once_but_respect_access_and_rate_limits(self):
+        for first, expected_calls in [(503, 2), (403, 1), (429, 1)]:
+            requests = []
+
+            def respond(request):
+                requests.append(request)
+                return httpx.Response(first) if len(requests) == 1 else post("clip", video_duration=10.3)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                api = InstagramApi(client)
+                if expected_calls == 2:
+                    self.assertEqual((await api.video("clip")).duration_seconds, 10.3)
+                else:
+                    with self.assertRaises(ValueError):
+                        await api.video("clip")
+                self.assertEqual(len(requests), expected_calls)
+
+    async def test_invalid_duration_does_not_hide_public_views(self):
+        for duration in (False, 0, -1, "invalid"):
+            self.pages["/p/clip/embed/"] = post("clip", video_duration=duration, video_view_count=93)
+            video = await self.api.video("clip")
+            self.assertIsNone(video.duration_seconds)
+            self.assertIsNone(video.duration_source)
+            self.assertEqual(video.views, 93)
+
+    async def test_float_sentinel_hides_counts_from_either_widget(self):
+        for base, detail in ((12.0, -1.0), (-1.0, 12.0)):
+            self.pages["/demo/embed/"] = profile({"shortcode": "clip", "is_video": True, "video_view_count": base})
+            self.pages["/p/clip/embed/"] = post("clip", video_view_count=detail)
+            data = await self.api.videos("demo", 1)
+            self.assertIsNone(data.videos[0].views)
+            self.assertIsNone(data.statistics.views.total)

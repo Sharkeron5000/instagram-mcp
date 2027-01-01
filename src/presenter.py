@@ -20,6 +20,8 @@ def normalize_username(value: str) -> str:
 
 def count(value: object) -> int | None:
     # Instagram can use a negative sentinel when a count is hidden.
+    if type(value) is float and value.is_integer():
+        value = int(value)
     return value if type(value) is int and value >= 0 else None
 
 
@@ -31,7 +33,9 @@ class Video(BaseModel):
     author: str | None = None
     caption: str | None = None
     published_at: datetime | None = None
-    duration_seconds: float | None = None
+    duration_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    duration_source: Literal["embed.video_duration"] | None = None
+    views_source: Literal["embed.video_view_count", "graph.view_count"] | None = None
     views: int | None = None
     plays: int | None = None
     likes: int | None = None
@@ -151,6 +155,13 @@ def view_trend(rows: list[tuple[int, int]]) -> ViewTrend:
     return trend
 
 
+class InteractionCheck(BaseModel):
+    sum_without_reposts: int | None
+    sum_with_reposts: int | None
+    difference_without_reposts: int | None
+    difference_with_reposts: int | None
+
+
 class Insights(BaseModel):
     model_config = ConfigDict(json_schema_mode_override="serialization")
 
@@ -158,8 +169,42 @@ class Insights(BaseModel):
     video: Video
     metrics: dict[str, int | float | None]
     warnings: list[str] = Field(default_factory=list)
+    views_source: Literal["insights.views"] = "insights.views"
+    public_views: int | None = Field(default=None, description="Счётчик video_view_count из публичного виджета.")
     view_trend: ViewTrend | None = None
     app_data: AppData | None = None
+
+    @computed_field
+    @property
+    def views_difference(self) -> int | None:
+        """Просмотры Insights минус публичный счётчик. Причина разницы неизвестна."""
+        views = count(self.metrics.get("views"))
+        return views - self.public_views if views is not None and self.public_views is not None else None
+
+    @computed_field
+    @property
+    def interaction_check(self) -> InteractionCheck:
+        """Сравнение с итогом Meta. Включение репостов в формулу Meta не подтверждено."""
+        components = [count(self.metrics.get(key)) for key in ("likes", "comments", "saved", "shares")]
+        base = sum(components) if None not in components else None
+        reposts = count(self.metrics.get("reposts"))
+        extended = base + reposts if base is not None and reposts is not None else None
+        total = count(self.metrics.get("total_interactions"))
+        return InteractionCheck(
+            sum_without_reposts=base, sum_with_reposts=extended,
+            difference_without_reposts=total - base if total is not None and base is not None else None,
+            difference_with_reposts=total - extended if total is not None and extended is not None else None,
+        )
+
+    def add_public_details(self, public: Video) -> None:
+        self.public_views = public.views
+        self.video.duration_seconds = public.duration_seconds
+        self.video.duration_source = public.duration_source
+        if public.duration_seconds is None:
+            self.warnings.append("Публичный виджет не указал длительность ролика.")
+        if self.views_difference:
+            self.warnings.append("Счётчики виджета и Insights расходятся. Для анализа используйте metrics.views. "
+                                 "Причина расхождения неизвестна.")
 
     @computed_field
     @property
