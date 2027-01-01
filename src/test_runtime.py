@@ -150,3 +150,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(runtime.reload())
         with self.assertRaises(ValueError):
             Runtime(self.client, self.path)
+
+    async def test_hourly_collection_is_opt_in_and_stops_with_server(self):
+        directory = self.path.parent / "state"
+        with patch.dict("os.environ", {"IG_DATA_DIR": str(directory)}):
+            runtime = Runtime(self.client, self.path)
+            async with runtime.running(http=True):
+                await asyncio.sleep(0)
+            self.assertEqual(self.headers, [])
+            self.path.write_bytes(self.original + b"IG_TRACK_VIEWS=1\n")
+            observed = asyncio.Event()
+
+            def respond(request):
+                if request.url.path.endswith("/456/media"):
+                    return httpx.Response(200, json={"data": [
+                        {"media_type": "VIDEO", "id": "91", "username": "demo",
+                         "permalink": "https://www.instagram.com/reel/Clip/"}]})
+                if request.url.path.endswith("/91/insights"):
+                    observed.set()
+                    return httpx.Response(200, json={"data": [{"name": "views", "values": [{"value": 8}]}]})
+                return self.respond(request)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                runtime = Runtime(client, self.path)
+                async with runtime.running(http=True):
+                    async with asyncio.timeout(2):
+                        await observed.wait()
+            self.assertEqual(runtime.history.observe("91", None).points[0].views, 8)
+            self.assertFalse(any(t.get_name().startswith("instagram-") for t in asyncio.all_tasks()))

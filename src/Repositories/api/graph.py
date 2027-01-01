@@ -1,10 +1,15 @@
+import math
 import re
+import time
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
-from src.presenter import MEDIA_PATH, Cursor, HistoryPage, Insights, MediaId, Username, Video, count, normalize_username
+from src.presenter import (
+    MEDIA_PATH, Audience, Breakdown, CommentPage, Cursor, HistoryPage, Insights, MediaId,
+    Username, Video, count, normalize_username,
+)
 from src.Repositories.api.facebook_tokens import validate_token
 
 FIELDS = "id,username,media_type,permalink,timestamp,like_count,comments_count"
@@ -18,6 +23,14 @@ NAME = TypeAdapter(Username)
 
 class InvalidParameter(ValueError):
     """Graph error 100 can mean a metric is unsupported for this video."""
+
+
+class PermissionDenied(ValueError):
+    """Meta denied the operation for the current token."""
+
+
+class InsufficientAudience(ValueError):
+    """Meta has too few users for the requested demographic breakdown."""
 
 
 def graph_video(row: dict) -> Video:
@@ -85,6 +98,10 @@ class InstagramGraph:
                 raise ValueError("Обновите токен IG_ACCESS_TOKEN и проверьте IG_LOGIN.")
             if code in (4, 17, 32, 613):
                 raise ValueError("Лимит запросов Meta. Повторите позже.")
+            if code in (10, 200) or response.status_code == 403:
+                raise PermissionDenied("Проверьте права приложения и тип токена.")
+            if code == 3006:
+                raise InsufficientAudience("Недостаточно данных для разбивки аудитории.")
             if code == 100:
                 raise InvalidParameter("Meta отклонила ID, поля или курсор. Проверьте их и права приложения.")
             raise ValueError("Meta отклонила запрос. Проверьте права приложения и тип токена.")
@@ -138,22 +155,30 @@ class InstagramGraph:
         if any(not isinstance(row, dict) or not row.get("media_type") for row in rows):
             raise ValueError(BAD_DATA)
         videos = [graph_video(row) for row in rows if row["media_type"] in ("VIDEO", "REELS")]
+        cursor = InstagramGraph._cursor(page, after, source == "business_discovery" and bool(rows))
+        return HistoryPage(profile=username, videos=videos, source=source,
+                           posts_scanned=len(rows), next_cursor=cursor)
+
+    @staticmethod
+    def _cursor(page: dict, after: str | None, discovery: bool = False) -> str | None:
         # Discovery provides cursors without a next URL. Never follow or expose paging URLs.
         paging = page.get("paging") or {}
         cursor = None
         if not isinstance(paging, dict):
             raise ValueError(BAD_DATA)
-        if paging.get("next") or (source == "business_discovery" and rows):
+        if paging.get("next") or discovery:
             cursors = paging.get("cursors") or {}
             cursor = cursors.get("after") if isinstance(cursors, dict) else None
             if paging.get("next") and not cursor:
                 raise ValueError(BAD_DATA)
         if cursor and cursor == after:
             raise ValueError("Meta повторила курсор. Остановите обход страниц.")
-        return HistoryPage(profile=username, videos=videos, source=source,
-                           posts_scanned=len(rows), next_cursor=cursor)
+        try:
+            return AFTER.validate_python(cursor) if cursor is not None else None
+        except ValidationError:
+            raise ValueError(BAD_DATA) from None
 
-    async def insights(self, media_id: str) -> Insights:
+    async def _owned_video(self, media_id: str) -> tuple[str, Video]:
         media_id = ID.validate_python(media_id)
         _, username = await self._account()
         row = await self._get(media_id, fields=self.fields)
@@ -161,16 +186,98 @@ class InstagramGraph:
             raise ValueError("Видео не принадлежит подключённому профилю.")
         if row.get("media_type") not in ("VIDEO", "REELS"):
             raise ValueError("Нужен ID видео или Reels из instagram_list_my_videos.")
-        video = graph_video(row)
-        names = BASIC + WATCH if video.kind == "reel" else BASIC
-        warnings = []
+        return username, graph_video(row)
+
+    async def comments(self, media_id: str, limit: int, after: str | None) -> CommentPage:
+        username, _ = await self._owned_video(media_id)
         try:
-            data = await self._get(f"{media_id}/insights", metric=",".join(names))
+            page = await self._get(f"{media_id}/comments", fields="id,text,timestamp", limit=limit,
+                                   **({"after": AFTER.validate_python(after)} if after else {}))
+        except (PermissionDenied, InvalidParameter):
+            permission = "instagram_manage_comments" if self.login == "facebook" else "instagram_business_manage_comments"
+            raise ValueError(f"Проверьте курсор и разрешение {permission} для комментариев.") from None
+        try:
+            return CommentPage(profile=username, media_id=media_id, comments=page.get("data"),
+                               next_cursor=self._cursor(page, after))
+        except ValidationError:
+            raise ValueError(BAD_DATA) from None
+
+    async def audience(self, breakdown: Breakdown) -> Audience:
+        owner, username = await self._account()
+        views = breakdown in ("follow_type", "media_product_type")
+        result = Audience(profile=username, breakdown=breakdown,
+                          metric="views" if views else "reached_audience_demographics",
+                          timeframe="last_30_days" if views else "this_month")
+        now = int(time.time())
+        period = (dict(period="day", since=now - 30 * 86400, until=now) if views
+                  else dict(period="lifetime", timeframe=result.timeframe))
+        try:
+            data = await self._get(f"{owner}/insights", metric=result.metric, metric_type="total_value",
+                                   breakdown=breakdown, **period)
+        except (InvalidParameter, InsufficientAudience) as error:
+            result.warnings.append(str(error))
+            return result
+        values = {}
+        try:
+            for entry in data["data"]:
+                if entry["name"] != result.metric:
+                    continue
+                for group in entry.get("total_value", {}).get("breakdowns", []):
+                    if group["dimension_keys"] != [breakdown]:
+                        continue
+                    for row in group["results"]:
+                        keys = row["dimension_values"]
+                        n = count(row["value"])
+                        if not isinstance(keys, list) or len(keys) != 1 or not isinstance(keys[0], str) or n is None:
+                            raise ValueError(BAD_DATA)
+                        values[keys[0]] = n
+        except (AttributeError, KeyError, TypeError):
+            raise ValueError(BAD_DATA) from None
+        if values:
+            result.values = values
+        else:
+            result.warnings.append("Meta не вернула данные по этой группе за выбранный период.")
+        return result
+
+    async def insights(self, media_id: str) -> Insights:
+        username, video = await self._owned_video(media_id)
+        reel = video.kind == "reel"
+        original = BASIC + WATCH if reel else BASIC
+        extras = ("reposts", "reels_skip_rate") if reel else ("reposts", "follows", "profile_visits")
+        names = original + extras
+        warnings = []
+        path = f"{media_id}/insights"
+        try:
+            data = await self._get(path, metric=",".join(names))
+            metrics = self._metrics(data, names)
         except InvalidParameter:
-            # Older feed videos can support reach and saves but reject the other metrics.
-            fallback = BASIC if video.kind == "reel" else ("reach", "saved")
-            data = await self._get(f"{media_id}/insights", metric=",".join(fallback))
+            # Recover the previous report first, then isolate unsupported additions.
+            fallback = original
+            try:
+                data = await self._get(path, metric=",".join(fallback))
+            except InvalidParameter:
+                fallback = BASIC if reel else ("reach", "saved")
+                data = await self._get(path, metric=",".join(fallback))
+            metrics = self._metrics(data, names)
             warnings.append("Meta отклонила полный набор. Повторный запрос включал " + ", ".join(fallback) + ".")
+            for name in extras:
+                try:
+                    data = await self._get(path, metric=name)
+                    metrics.update(self._metrics(data, (name,)))
+                except InvalidParameter:
+                    warnings.append(f"Meta отклонила показатель {name}.")
+                except ValueError as error:
+                    warnings.append(f"Проверка дополнительных метрик прервана. {error}")
+                    break
+        if all(v is None for v in metrics.values()):
+            warnings.append("Нет доступных Insights. Проверьте права, возраст и дату публикации видео.")
+        metrics.update(replays=None, completion_rate=None)
+        if reel:
+            metrics.update(follows=None, profile_visits=None)
+        return Insights(profile=username, video=video, metrics=metrics, warnings=warnings)
+
+    @staticmethod
+    def _metrics(data: dict, names: tuple[str, ...]) -> dict[str, int | float | None]:
         rows = data.get("data")
         if not isinstance(rows, list):
             raise ValueError(BAD_DATA)
@@ -181,8 +288,13 @@ class InstagramGraph:
             values = entry.get("values")
             if entry["name"] in metrics and isinstance(values, list) and values and isinstance(values[0], dict):
                 value = values[0].get("value")
-                if type(value) in (int, float) and value >= 0:
+                if entry["name"] == "reels_skip_rate":
+                    if type(value) not in (int, float) or not 0 <= value <= 100:
+                        continue
+                if count(value) is not None or (type(value) is float and math.isfinite(value) and value >= 0):
                     metrics[entry["name"]] = value
-        if all(v is None for v in metrics.values()):
-            warnings.append("Нет доступных Insights. Проверьте права, возраст и дату публикации видео.")
-        return Insights(profile=username, video=video, metrics=metrics, warnings=warnings)
+        return metrics
+
+    async def views(self, media_id: str) -> int | None:
+        data = await self._get(f"{ID.validate_python(media_id)}/insights", metric="views")
+        return count(self._metrics(data, ("views",))["views"])

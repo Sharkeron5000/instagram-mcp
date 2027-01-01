@@ -2,13 +2,15 @@
 
 import asyncio
 import os
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 
 from src.Repositories.api.facebook_tokens import FacebookTokens, TokenError
-from src.Repositories.api.graph import InstagramGraph
+from src.Repositories.api.graph import InstagramGraph, InvalidParameter
+from src.Repositories.views import ViewHistory
 from src.tokens import LOG, config, monitor, read_env
 
 
@@ -35,6 +37,8 @@ class Runtime:
         self.oauth_secret = os.getenv("OAUTH_CLIENT_SECRET", cfg.get("OAUTH_CLIENT_SECRET") or "")
         self.owner_key = os.getenv("OAUTH_OWNER_KEY", cfg.get("OAUTH_OWNER_KEY") or "")
         self.graph = InstagramGraph(client, token, login, user_id)
+        self.history = ViewHistory(Path(os.getenv("IG_DATA_DIR", ".instagram-mcp")) / "views.sqlite3")
+        self.track_views = cfg.get("IG_TRACK_VIEWS", os.getenv("IG_TRACK_VIEWS")) == "1"
         self.username = os.getenv("IG_USERNAME", cfg.get("IG_USERNAME") or "")
         self.host = os.getenv("MCP_HOST", cfg.get("MCP_HOST") or "")
         self.mcp_token = os.getenv("MCP_TOKEN", cfg.get("MCP_TOKEN") or "")
@@ -76,9 +80,27 @@ class Runtime:
             return None
         return asyncio.create_task(monitor(api, self.graph.access_token), name="facebook-token-monitor")
 
+    async def _collect_views(self):
+        while True:
+            if self.graph.access_token:
+                try:
+                    page = await self.graph.mine(10, None)
+                    for video in page.videos:
+                        try:
+                            views = await self.graph.views(video.media_id)
+                        except InvalidParameter:
+                            continue
+                        if views is not None:
+                            self.history.observe(video.media_id, views)
+                except (ValueError, OSError, sqlite3.Error, OverflowError):
+                    LOG.warning("Не удалось завершить сбор просмотров. Следующая попытка через час.")
+            await asyncio.sleep(3600)
+
     @asynccontextmanager
     async def running(self, *, http: bool, interval: float = 1.0):
         checker = self._monitor() if http else None
+        collector = (asyncio.create_task(self._collect_views(), name="instagram-view-history")
+                     if http and self.track_views else None)
 
         async def watch():
             nonlocal checker
@@ -94,7 +116,7 @@ class Runtime:
         try:
             yield
         finally:
-            for task in (watcher, checker):
+            for task in (watcher, checker, collector):
                 if task:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)

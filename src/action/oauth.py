@@ -96,7 +96,8 @@ class OAuth:
         page = HTMLResponse(f"""<!doctype html><html lang="ru"><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
         <title>Instagram MCP</title><h1>Доступ для ChatGPT</h1>
-        <p>ChatGPT сможет читать ролики и закрытую статистику вашего аккаунта Instagram.
+        <p>ChatGPT сможет читать ролики, комментарии и закрытую статистику вашего аккаунта Instagram.
+        Сервер хранит последние 168 замеров просмотров каждого запрошенного ролика.
         Подтверждайте только подключение, которое вы начали сами.</p>
         <form method="post" action="/authorize">
         <input type="hidden" name="flow" value="{flow}">

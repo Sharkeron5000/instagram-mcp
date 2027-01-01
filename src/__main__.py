@@ -19,7 +19,7 @@ async def main():
     path = args.env_file or (Path(".env") if Path(".env").exists() else None)
     async with httpx.AsyncClient(timeout=12.0) as client:
         runtime = Runtime(client, path)
-        server = build_server(client, runtime.username, runtime.host, graph=runtime.graph)
+        server = build_server(client, runtime.username, runtime.host, graph=runtime.graph, history=runtime.history)
         if args.http:
             oauth = None
             if runtime.oauth_secret or runtime.owner_key:

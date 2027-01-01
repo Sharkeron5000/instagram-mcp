@@ -1,8 +1,12 @@
 import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
+from src.Repositories.views import ViewHistory
 from .mcp import build_server, http_app
 
 TOKEN = "x" * 48
@@ -68,7 +72,11 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
         tools = (await self.request("tools/list", {})).json()["result"]["tools"]
         self.assertEqual({tool["name"] for tool in tools},
                          {"instagram_list_videos", "instagram_get_video", "instagram_list_my_videos",
-                          "instagram_get_video_insights", "instagram_list_author_videos"})
+                          "instagram_get_video_insights", "instagram_list_author_videos",
+                          "instagram_list_video_comments", "instagram_get_account_audience"})
+        insights = next(t for t in tools if t["name"] == "instagram_get_video_insights")
+        self.assertIn("retention_chart", insights["outputSchema"]["properties"])
+        self.assertIn("largest_drop", insights["outputSchema"]["properties"])
         for args, expected in [({}, "me"), ({"username": "@Another"}, "another")]:
             data = (await self.call("instagram_list_videos", **args))["structuredContent"]
             self.assertEqual(data["profile"], expected)
@@ -112,6 +120,21 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await self.call("instagram_list_author_videos", **args))["isError"])
         self.assertTrue((await self.call("instagram_get_video_insights", media_id="../me"))["isError"])
 
+    @running
+    async def test_analytics_arguments(self):
+        for args in [{"limit": 51}, {"after": "../"}, {"media_id": "me"}]:
+            result = await self.call("instagram_list_video_comments", **{"media_id": "123", **args})
+            self.assertTrue(result["isError"])
+            self.assertNotIn("IG_ACCESS_TOKEN", result["content"][0]["text"])
+        for data in [{"retention_by_second": [101]}, {"replays": -1}, {"view_sources_percent": {"Feed": 102}},
+                     {"completion_rate": True}, {"follows": 1.2},
+                     {"follower_views_percent": 90, "non_follower_views_percent": 68},
+                     {"view_sources_percent": {"Лента": 90, "Профиль": 90}},
+                     {"demographics_percent": {"age": {"18-24": 90, "25-34": 60}}}]:
+            result = await self.call("instagram_get_video_insights", media_id="101", app_data=data)
+            self.assertTrue(result["isError"])
+            self.assertNotIn("IG_ACCESS_TOKEN", result["content"][0]["text"])
+
 
 class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
     async def test_connected_history_to_insights(self):
@@ -124,6 +147,7 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
             "me": {"username": "creator", "user_id": "123"},
             "media": {"data": [media]},
             media_id: media,
+            "comments": {"data": [{"id": "99", "text": "Тест"}]},
             "insights": {"data": [{"name": "reach", "values": [{"value": 521}]}]},
         }
 
@@ -132,7 +156,11 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json=pages[request.url.path.split("/")[-1]])
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
-            server = build_server(upstream, "different", graph=InstagramGraph(upstream, "private-token"))
+            history = ViewHistory(Path(self.enterContext(tempfile.TemporaryDirectory())) / "views.db")
+            server = build_server(upstream, "different", graph=InstagramGraph(upstream, "private-token"), history=history)
+            insights = next(t for t in await server.list_tools() if t.name == "instagram_get_video_insights")
+            self.assertFalse(insights.annotations.readOnlyHint)
+            self.assertFalse(insights.annotations.idempotentHint)
             app = http_app(server, TOKEN)
             async with app.router.lifespan_context(app), httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000", headers=HEADERS
@@ -151,3 +179,25 @@ class ConnectedMcpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(video["media_id"], media_id)
                 report = await call("instagram_get_video_insights", {"media_id": video["media_id"]})
                 self.assertEqual(report["metrics"]["reach"], 521)
+                comments = await call("instagram_list_video_comments", {"media_id": media_id})
+                self.assertEqual(comments["comments"][0]["text"], "Тест")
+                audience = await call("instagram_get_account_audience", {"breakdown": "age"})
+                self.assertEqual(audience["scope"], "account")
+                report = await call("instagram_get_video_insights", {
+                    "media_id": media_id,
+                    "app_data": {"retention_by_second": [100, 80.5, 45, None, 5],
+                                 "follows": 4, "completion_rate": 2, "view_sources_percent": {"Лента": 40},
+                                 "demographics_percent": {"gender": {"A": 51, "B": 50}, "age": {"25-34": 40}}},
+                })
+                self.assertIsNone(report["metrics"]["follows"])
+                self.assertEqual(report["app_data_source"], "user_chat")
+                self.assertEqual(report["app_data"]["follows"], 4)
+                self.assertEqual(report["app_data"]["completion_rate"], 2)
+                self.assertEqual(report["largest_drop"], {"from_second": 1, "to_second": 2, "percentage_points": 35.5})
+                self.assertEqual(len(report["retention_chart"]), 5)
+                with patch.object(history, "observe", side_effect=ValueError("invalid time")):
+                    report = await call("instagram_get_video_insights", {"media_id": media_id})
+                    self.assertEqual(report["metrics"]["reach"], 521)
+                    self.assertIsNone(report["view_trend"])
+                    self.assertIsNone(report["app_data_source"])
+                    self.assertTrue(report["warnings"])
